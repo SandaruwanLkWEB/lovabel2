@@ -6,12 +6,17 @@ import http.server
 import socketserver
 import logging
 import asyncio
+import tempfile
+import shutil
+import subprocess
+import gc
 from dataclasses import dataclass
 from typing import Optional, Tuple, List, Set
 
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
 from selenium import webdriver
+from selenium.common.exceptions import SessionNotCreatedException, WebDriverException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
@@ -44,22 +49,76 @@ def run_dummy_server():
         httpd.serve_forever()
 
 
+def _cleanup_path(path: Optional[str]):
+    if not path:
+        return
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception as e:
+        logger.info("Temp Chrome profile cleanup skipped for %s: %s", path, e)
+
+
+def _cleanup_orphan_browsers():
+    """Best-effort cleanup for Chrome/ChromeDriver processes left by crashed sessions."""
+    patterns = ["chromedriver", "chromium", "chrome --headless", "chrome_crashpad"]
+    for pattern in patterns:
+        try:
+            subprocess.run(["pkill", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            logger.info("Browser process cleanup skipped for pattern %s: %s", pattern, e)
+
+
 def build_chrome_driver():
+    profile_dir = tempfile.mkdtemp(prefix="chrome-profile-")
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-setuid-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
     options.add_argument("--disable-extensions")
-    options.add_argument("--window-size=1440,1600")
+    options.add_argument("--disable-background-networking")
+    options.add_argument("--disable-sync")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--disable-translate")
+    options.add_argument("--metrics-recording-only")
+    options.add_argument("--mute-audio")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-features=Translate,BackForwardCache,MediaRouter")
+    options.add_argument("--window-size=1280,720")
     options.add_argument("--lang=en-US")
+    options.add_argument(f"--user-data-dir={profile_dir}")
     options.add_argument("--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-    # Stripe portal is a React app. eager is faster but still lets us wait for the UI ourselves.
     options.page_load_strategy = "eager"
     options.binary_location = os.environ.get("CHROME_BIN", "/usr/bin/chromium")
     service = Service(os.environ.get("CHROMEDRIVER_PATH", "/usr/bin/chromedriver"))
-    return webdriver.Chrome(service=service, options=options)
+    try:
+        driver = webdriver.Chrome(service=service, options=options)
+        driver._bot_profile_dir = profile_dir
+        return driver
+    except Exception:
+        _cleanup_path(profile_dir)
+        raise
+
+
+def build_chrome_driver_with_retry():
+    retries = int(os.environ.get("CHROME_START_RETRIES", "1"))
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            return build_chrome_driver()
+        except (SessionNotCreatedException, WebDriverException) as e:
+            last_error = e
+            logger.exception("Chrome/WebDriver start failed on attempt %s/%s", attempt + 1, retries + 1)
+            _cleanup_orphan_browsers()
+            gc.collect()
+            if attempt < retries:
+                time.sleep(3)
+    raise last_error
 
 
 PRE_CONFIRM_WAIT_SECONDS = int(os.environ.get("PRE_CONFIRM_WAIT_SECONDS", "15"))
@@ -70,6 +129,7 @@ FINAL_VERIFY_WAIT_SECONDS = int(os.environ.get("FINAL_VERIFY_WAIT_SECONDS", "90"
 AFTER_UPDATE_CLICK_WAIT_SECONDS = int(os.environ.get("AFTER_UPDATE_CLICK_WAIT_SECONDS", "10"))
 LINK_REPEAT_COUNT = int(os.environ.get("LINK_REPEAT_COUNT", "9"))
 ALLOWED_TELEGRAM_USER_IDS_RAW = os.environ.get("ALLOWED_TELEGRAM_USER_IDS", "").strip()
+CLEAN_BROWSER_PROCESSES_AFTER_EACH_RUN = os.environ.get("CLEAN_BROWSER_PROCESSES_AFTER_EACH_RUN", "1").strip().lower() not in {"0", "false", "no"}
 
 
 def _parse_allowed_telegram_user_ids(raw_value: str) -> Set[int]:
@@ -488,8 +548,11 @@ def _click_update_subscription_and_report(driver) -> Tuple[bool, str]:
 def run_stripe_clicker(target_url):
     driver = None
     try:
+        if CLEAN_BROWSER_PROCESSES_AFTER_EACH_RUN:
+            _cleanup_orphan_browsers()
+        gc.collect()
         logger.info(f"Starting browser for URL: {target_url}")
-        driver = build_chrome_driver()
+        driver = build_chrome_driver_with_retry()
         wait = WebDriverWait(driver, 60)
         driver.get(target_url)
         wait.until(lambda d: d.execute_script("return document.readyState") in ["interactive", "complete"])
@@ -533,12 +596,29 @@ def run_stripe_clicker(target_url):
         ok, msg = _click_update_subscription_and_report(driver)
         return msg if ok else f"❌ {msg}"
 
-    except Exception as e:
+    except SessionNotCreatedException:
+        logger.exception("Chrome could not start")
+        return "❌ Chrome browser එක start වෙන්න බැරි වුණා. Memory/resource cleanup කරලා නැවත try කරන්න."
+    except WebDriverException as e:
+        logger.exception("Selenium/WebDriver Error")
+        msg = str(e).lower()
+        if "invalid session id" in msg or "session deleted" in msg or "chrome not reachable" in msg:
+            return "❌ Browser session එක close/crash වෙලා. Cleanup කරලා නැවත run කරන්න."
+        return "❌ Selenium/browser error එකක් ආවා. Logs බලන්න."
+    except Exception:
         logger.exception("Automation Error")
-        return f"❌ දෝෂය: {str(e)}"
+        return "❌ අනපේක්ෂිත දෝෂයක් ආවා. Logs බලන්න."
     finally:
+        profile_dir = getattr(driver, "_bot_profile_dir", None) if driver else None
         if driver:
-            driver.quit()
+            try:
+                driver.quit()
+            except Exception as e:
+                logger.info("driver.quit skipped/failed: %s", e)
+        _cleanup_path(profile_dir)
+        if CLEAN_BROWSER_PROCESSES_AFTER_EACH_RUN:
+            _cleanup_orphan_browsers()
+        gc.collect()
 
 
 def _extract_stripe_links(text: str) -> List[str]:
